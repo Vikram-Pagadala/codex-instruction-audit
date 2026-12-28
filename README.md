@@ -31,6 +31,14 @@ python audit.py /path/to/repository --scope services/payments --budget 32768
 python audit.py /path/to/repository --fallback TEAM_GUIDE.md --json > instruction-report.json
 ```
 
+Use `--sarif` instead of `--json` for SARIF 2.1.0 review findings:
+
+```bash
+python audit.py examples/sample-project --sarif > instruction-results.sarif
+```
+
+SARIF uses the existing finding codes as rule IDs, reports all findings as review warnings, and includes relative URI-encoded file paths and line locations when available. Scope-only findings do not invent a file or line. Exit codes and redaction remain unchanged.
+
 The JSON report includes each discovered file's status, scope, byte size, selected path chain, estimated available bytes and findings. It never prints instruction text, inferred rule phrases or file contents; relative paths and line numbers are enough to inspect findings locally.
 
 ## What it checks

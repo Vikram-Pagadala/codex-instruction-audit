@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from audit import scan, safe_fallbacks
+from audit import scan, safe_fallbacks, sarif_report
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -103,6 +103,51 @@ class AuditTests(unittest.TestCase):
     def test_invalid_utf8(self):
         (self.root / "AGENTS.md").write_bytes(b"\xff")
         self.assertEqual(scan(self.root)["findings"][0]["code"], "unreadable_instruction")
+
+    def test_sarif_repeated_findings_and_locations(self):
+        self.put("AGENTS.md", "- Always check status.")
+        self.put("folder #1/AGENTS.md", "- Never check status.")
+        self.put("other/AGENTS.md", "- Never check status.")
+        report = sarif_report(scan(self.root))
+        self.assertEqual(report["version"], "2.1.0")
+        run = report["runs"][0]
+        self.assertEqual([r["id"] for r in run["tool"]["driver"]["rules"]],
+                         ["opposite_directive"])
+        self.assertEqual(len(run["results"]), 2)
+        first = run["results"][0]
+        self.assertEqual(first["ruleId"], "opposite_directive")
+        self.assertEqual(first["level"], "warning")
+        physical = first["locations"][0]["physicalLocation"]
+        self.assertEqual(physical["artifactLocation"]["uri"], "folder%20%231/AGENTS.md")
+        self.assertEqual(physical["region"], {"startLine": 1, "endLine": 1})
+        self.assertEqual(first["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                         "AGENTS.md")
+        self.assertNotIn("check status", json.dumps(report))
+        self.assertNotIn(str(self.root), json.dumps(report))
+
+    def test_sarif_file_and_unknown_locations(self):
+        self.put("sub/AGENTS.md", "")
+        run = sarif_report(scan(self.root))["runs"][0]
+        by_id = {r["ruleId"]: r for r in run["results"]}
+        self.assertNotIn("locations", by_id["no_root_instruction"])
+        physical = by_id["empty_instruction"]["locations"][0]["physicalLocation"]
+        self.assertEqual(physical["artifactLocation"]["uri"], "sub/AGENTS.md")
+        self.assertNotIn("region", physical)
+
+    def test_cli_sarif_keeps_exit_codes(self):
+        self.put("AGENTS.md", "ok")
+        cmd = [sys.executable, str(ROOT / "audit.py"), str(self.root)]
+        result = subprocess.run(cmd + ["--sarif"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["runs"][0]["results"], [])
+        self.put("AGENTS.md", "")
+        result = subprocess.run(cmd + ["--sarif"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(json.loads(result.stdout)["runs"][0]["results"])
+        for args in [["--sarif", "--json"], ["--sarif", "--budget", "0"]]:
+            invalid = subprocess.run(cmd + args, capture_output=True, text=True)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertEqual(invalid.stdout, "")
 
     def test_cli_fixture(self):
         p = subprocess.run([sys.executable, str(ROOT / "audit.py"),
