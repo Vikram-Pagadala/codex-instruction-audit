@@ -92,6 +92,45 @@ class AuditTests(unittest.TestCase):
         self.put("AGENTS.md", "ok")
         self.assertEqual(len(scan(self.root)["files"]), 1)
 
+    def test_extra_exclusions_only_match_literal_directory_names(self):
+        self.put("AGENTS.md", "root")
+        self.put("generated/AGENTS.md", "generated")
+        self.put("sub/generated/AGENTS.md", "nested generated")
+        self.put("sub/AGENTS.md", "sub")
+        self.put("vendor/AGENTS.md", "default excluded")
+        self.put("generated-copy/AGENTS.md", "not excluded")
+        baseline = scan(self.root)
+        self.assertEqual(len(baseline["files"]), 5)
+        report = scan(self.root, exclude_dirs=["generated", "gen*"])
+        self.assertEqual([item["path"] for item in report["files"]],
+                         ["AGENTS.md", "generated-copy/AGENTS.md", "sub/AGENTS.md"])
+        for scope in ["generated", "sub/generated"]:
+            with self.assertRaises(ValueError):
+                scan(self.root, scopes=[scope], exclude_dirs=["generated"])
+        # A caller's explicit root is never made invisible by its basename.
+        self.assertEqual(len(scan(self.root, exclude_dirs=[self.root.name])["files"]), 5)
+
+    def test_extra_exclusions_invalid_names(self):
+        for name in ["", ".", "..", "sub/generated", "sub\\generated", "nul\x00name"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                scan(self.root, exclude_dirs=[name])
+
+    def test_cli_extra_exclusions(self):
+        self.put("AGENTS.md", "root")
+        self.put("generated/AGENTS.md", "generated")
+        self.put("sub/third-party/AGENTS.md", "third-party")
+        cmd = [sys.executable, str(ROOT / "audit.py"), str(self.root), "--json"]
+        result = subprocess.run(cmd + ["--exclude-dir", "generated",
+                                       "--exclude-dir", "third-party"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["files"]), 1)
+        result = subprocess.run(cmd + ["--exclude-dir", "../outside"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("excluded directory name", result.stderr)
+
     def test_invalid_inputs(self):
         with self.assertRaises(ValueError):
             safe_fallbacks(["../outside"])

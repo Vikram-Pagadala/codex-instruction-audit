@@ -56,13 +56,23 @@ def scope_parts(root, raw):
     return current.relative_to(root).as_posix()
 
 
-def scan(root, scopes=(), budget=DEFAULT_BUDGET, fallbacks=()):
+def excluded_dirs(names):
+    result = set(SKIP)
+    for name in names:
+        if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+            raise ValueError("excluded directory names must be plain names")
+        result.add(name)
+    return result
+
+
+def scan(root, scopes=(), budget=DEFAULT_BUDGET, fallbacks=(), exclude_dirs=()):
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("root must be a directory")
     if budget < 1:
         raise ValueError("budget must be positive")
     names = safe_fallbacks(fallbacks)
+    exclusions = excluded_dirs(exclude_dirs)
     explicit = [scope_parts(root, p) for p in scopes]
     warnings = []
     inventory = {}
@@ -76,7 +86,7 @@ def scan(root, scopes=(), budget=DEFAULT_BUDGET, fallbacks=()):
         raise ValueError("a directory could not be read") from exc
     for dirpath, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
         directory = Path(dirpath)
-        dirs[:] = sorted(name for name in dirs if name not in SKIP and not name.startswith(".")
+        dirs[:] = sorted(name for name in dirs if name not in exclusions and not name.startswith(".")
                          and not (directory / name).is_symlink())
         scope = rel(directory)
         # Explicitly report only known instruction filenames, including nonregular entries.
@@ -105,7 +115,7 @@ def scan(root, scopes=(), budget=DEFAULT_BUDGET, fallbacks=()):
                 bodies[rel(path)] = body
     # If a requested scope is in an ignored tree, fail instead of suggesting coverage.
     for scope in explicit:
-        if scope != "." and any(p.startswith(".") or p in SKIP for p in Path(scope).parts):
+        if scope != "." and any(p.startswith(".") or p in exclusions for p in Path(scope).parts):
             raise ValueError("explicit scope is in an excluded directory")
     if "." not in selected:
         warn("no_root_instruction", ".")
@@ -157,12 +167,13 @@ def main(argv=None):
     parser.add_argument("--scope", action="append", default=[], help="additional relative working directory")
     parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="project instruction byte budget")
     parser.add_argument("--fallback", action="append", default=[], help="additional filename in discovery order")
+    parser.add_argument("--exclude-dir", action="append", default=[], help="additional literal directory name to skip")
     parser.add_argument("--json", action="store_true", help="stable machine-readable report")
     args = parser.parse_args(argv)
     try:
-        report = scan(args.root, args.scope, args.budget, args.fallback)
+        report = scan(args.root, args.scope, args.budget, args.fallback, args.exclude_dir)
     except (ValueError, OSError):
-        print("audit: invalid root, scope, budget, fallback filename or unreadable directory", file=sys.stderr)
+        print("audit: invalid root, scope, budget, fallback filename, excluded directory name or unreadable directory", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=True))
