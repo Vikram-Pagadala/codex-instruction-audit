@@ -1,0 +1,123 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from audit import scan, safe_fallbacks
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def put(self, name, body):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf8")
+        return path
+
+    def test_nested_override(self):
+        self.put("AGENTS.md", "root")
+        self.put("sub/AGENTS.md", "old")
+        self.put("sub/AGENTS.override.md", "new")
+        r = scan(self.root)
+        self.assertEqual([i["path"] for i in r["scopes"][1]["instruction_files"]],
+                         ["AGENTS.md", "sub/AGENTS.override.md"])
+        self.assertEqual([i["code"] for i in r["findings"]], ["shadowed_instruction"])
+
+    def test_first_nonempty_then_fallback(self):
+        self.put("AGENTS.override.md", "  \n")
+        self.put("AGENTS.md", "")
+        self.put("TEAM.md", "rules")
+        r = scan(self.root, fallbacks=["TEAM.md"])
+        self.assertEqual(r["scopes"][0]["instruction_files"][0]["path"], "TEAM.md")
+
+    def test_budget_counts_bytes_not_characters(self):
+        self.put("AGENTS.md", "éé")
+        self.put("x/AGENTS.md", "aaa")
+        report = scan(self.root, budget=5)
+        entries = report["scopes"][1]["instruction_files"]
+        self.assertEqual([e["estimated_available_bytes"] for e in entries], [4, 1])
+        self.assertEqual(report["findings"][0]["code"], "budget_exceeded")
+
+    def test_exact_opposites_not_source_text(self):
+        self.put("AGENTS.md", "- ALWAYS check status.\n")
+        self.put("sub/AGENTS.md", "- never   check status\n")
+        report = scan(self.root)
+        self.assertEqual(report["findings"][0]["code"], "opposite_directive")
+        self.assertNotIn("check status", json.dumps(report))
+
+    def test_sibling_scopes_not_compared(self):
+        self.put("AGENTS.md", "# Common")
+        self.put("x/AGENTS.md", "- Always run X")
+        self.put("y/AGENTS.md", "- Never run X")
+        self.assertFalse(scan(self.root)["findings"])
+
+    def test_fenced_example_excluded(self):
+        self.put("AGENTS.md", "- Always run X\n")
+        self.put("x/AGENTS.md", "```md\n- Never run X\n```")
+        self.assertFalse(scan(self.root)["findings"])
+
+    def test_coverage_custom_scope(self):
+        self.put("AGENTS.md", "# Common")
+        (self.root / "sub" / "nested").mkdir(parents=True)
+        r = scan(self.root, scopes=["sub/nested"])
+        self.assertTrue(r["scopes"][-1]["covered"])
+
+    def test_no_root_guidance(self):
+        r = scan(self.root)
+        self.assertFalse(r["scopes"][0]["covered"])
+        self.assertEqual(r["findings"][0]["code"], "no_root_instruction")
+
+    def test_symlink_is_never_read(self):
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / "secret"
+            secret.write_text("sensitive content")
+            (self.root / "AGENTS.md").symlink_to(secret)
+            r = scan(self.root)
+            self.assertEqual(r["files"][0]["status"], "skipped")
+            self.assertNotIn("sensitive", json.dumps(r))
+            (self.root / "other").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                scan(self.root, scopes=["other"])
+
+    def test_hidden_and_vendor_skipped(self):
+        self.put(".git/AGENTS.md", "ignored")
+        self.put("vendor/AGENTS.md", "ignored")
+        self.put("AGENTS.md", "ok")
+        self.assertEqual(len(scan(self.root)["files"]), 1)
+
+    def test_invalid_inputs(self):
+        with self.assertRaises(ValueError):
+            safe_fallbacks(["../outside"])
+        with self.assertRaises(ValueError):
+            scan(self.root, scopes=["../outside"])
+        with self.assertRaises(ValueError):
+            scan(self.root, budget=0)
+
+    def test_invalid_utf8(self):
+        (self.root / "AGENTS.md").write_bytes(b"\xff")
+        self.assertEqual(scan(self.root)["findings"][0]["code"], "unreadable_instruction")
+
+    def test_cli_fixture(self):
+        p = subprocess.run([sys.executable, str(ROOT / "audit.py"),
+                            str(ROOT / "examples/sample-project"), "--json"],
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(json.loads(p.stdout)["findings"]), 2)
+
+    def test_cli_ok_and_invalid(self):
+        self.put("AGENTS.md", "root")
+        for args, code in [([], 0), (["--budget", "0"], 2)]:
+            result = subprocess.run([sys.executable, str(ROOT / "audit.py"), str(self.root), *args],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, code)
+
+
+if __name__ == "__main__":
+    unittest.main()
