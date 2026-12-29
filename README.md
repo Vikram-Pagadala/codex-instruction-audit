@@ -34,6 +34,14 @@ python audit.py /path/to/repository --exclude-dir generated --exclude-dir third-
 
 Repeat `--exclude-dir NAME` to skip directories with that exact name at any depth, in addition to the default exclusions. Names are literal, not paths or glob patterns. The explicitly selected root is still scanned; requesting a scope inside an excluded directory is invalid. Directory symlinks are still skipped.
 
+Use `--sarif` instead of `--json` for SARIF 2.1.0 review findings:
+
+```bash
+python audit.py examples/sample-project --sarif > instruction-results.sarif
+```
+
+SARIF uses the existing finding codes as rule IDs, reports all findings as review warnings, and includes relative URI-encoded file paths and line locations when available. Scope-only findings do not invent a file or line. Exit codes and redaction remain unchanged.
+
 The JSON report includes each discovered file's status, scope, byte size, selected path chain, estimated available bytes and findings. It never prints instruction text, inferred rule phrases or file contents; relative paths and line numbers are enough to inspect findings locally.
 
 ## What it checks

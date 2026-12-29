@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from urllib.parse import quote_from_bytes
 
 DEFAULT_BUDGET = 32768
 MAX_FILE = 2 * 1024 * 1024
@@ -161,6 +162,39 @@ def scan(root, scopes=(), budget=DEFAULT_BUDGET, fallbacks=(), exclude_dirs=()):
     return {"budget_bytes": budget, "files": list(inventory.values()), "scopes": reports, "findings": warnings}
 
 
+def sarif_report(report):
+    """Convert review findings to SARIF 2.1.0 without leaking instruction text."""
+    codes = sorted({item["code"] for item in report["findings"]})
+
+    def location(path, line=None):
+        physical = {"artifactLocation": {"uri": quote_from_bytes(os.fsencode(path), safe="/")}}
+        if line is not None:
+            physical["region"] = {"startLine": line, "endLine": line}
+        return {"physicalLocation": physical}
+
+    results = []
+    for item in report["findings"]:
+        code = item["code"]
+        result = {"ruleId": code, "level": "warning",
+                  "message": {"text": code.replace("_", " ")}}
+        if code == "opposite_directive":
+            result["locations"] = [location(item["second_file"], item["second_line"])]
+            result["relatedLocations"] = [
+                {"id": 1, **location(item["first_file"], item["first_line"])}
+            ]
+        elif code in {"empty_instruction", "shadowed_instruction", "unreadable_instruction"}:
+            result["locations"] = [location(item["path"])]
+        # Root and budget findings describe a scope, not a source file.
+        results.append(result)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{"tool": {"driver": {"name": "Codex Instruction Audit",
+                                      "rules": [{"id": code} for code in codes]}},
+                  "results": results}],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", help="explicit repository root")
@@ -168,14 +202,18 @@ def main(argv=None):
     parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="project instruction byte budget")
     parser.add_argument("--fallback", action="append", default=[], help="additional filename in discovery order")
     parser.add_argument("--exclude-dir", action="append", default=[], help="additional literal directory name to skip")
-    parser.add_argument("--json", action="store_true", help="stable machine-readable report")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="stable machine-readable report")
+    output.add_argument("--sarif", action="store_true", help="SARIF 2.1.0 review findings")
     args = parser.parse_args(argv)
     try:
         report = scan(args.root, args.scope, args.budget, args.fallback, args.exclude_dir)
     except (ValueError, OSError):
         print("audit: invalid root, scope, budget, fallback filename, excluded directory name or unreadable directory", file=sys.stderr)
         return 2
-    if args.json:
+    if args.sarif:
+        print(json.dumps(sarif_report(report), indent=2, ensure_ascii=True))
+    elif args.json:
         print(json.dumps(report, indent=2, ensure_ascii=True))
     else:
         print(f"Files: {len(report['files'])} | Scopes: {len(report['scopes'])} | Findings: {len(report['findings'])}")
