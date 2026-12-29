@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -92,6 +93,45 @@ class AuditTests(unittest.TestCase):
         self.put("AGENTS.md", "ok")
         self.assertEqual(len(scan(self.root)["files"]), 1)
 
+    def test_extra_exclusions_only_match_literal_directory_names(self):
+        self.put("AGENTS.md", "root")
+        self.put("generated/AGENTS.md", "generated")
+        self.put("sub/generated/AGENTS.md", "nested generated")
+        self.put("sub/AGENTS.md", "sub")
+        self.put("vendor/AGENTS.md", "default excluded")
+        self.put("generated-copy/AGENTS.md", "not excluded")
+        baseline = scan(self.root)
+        self.assertEqual(len(baseline["files"]), 5)
+        report = scan(self.root, exclude_dirs=["generated", "gen*"])
+        self.assertEqual([item["path"] for item in report["files"]],
+                         ["AGENTS.md", "generated-copy/AGENTS.md", "sub/AGENTS.md"])
+        for scope in ["generated", "sub/generated"]:
+            with self.assertRaises(ValueError):
+                scan(self.root, scopes=[scope], exclude_dirs=["generated"])
+        # A caller's explicit root is never made invisible by its basename.
+        self.assertEqual(len(scan(self.root, exclude_dirs=[self.root.name])["files"]), 5)
+
+    def test_extra_exclusions_invalid_names(self):
+        for name in ["", ".", "..", "sub/generated", "sub\\generated", "nul\x00name"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                scan(self.root, exclude_dirs=[name])
+
+    def test_cli_extra_exclusions(self):
+        self.put("AGENTS.md", "root")
+        self.put("generated/AGENTS.md", "generated")
+        self.put("sub/third-party/AGENTS.md", "third-party")
+        cmd = [sys.executable, str(ROOT / "audit.py"), str(self.root), "--json"]
+        result = subprocess.run(cmd + ["--exclude-dir", "generated",
+                                       "--exclude-dir", "third-party"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["files"]), 1)
+        result = subprocess.run(cmd + ["--exclude-dir", "../outside"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("excluded directory name", result.stderr)
+
     def test_invalid_inputs(self):
         with self.assertRaises(ValueError):
             safe_fallbacks(["../outside"])
@@ -133,6 +173,40 @@ class AuditTests(unittest.TestCase):
         physical = by_id["empty_instruction"]["locations"][0]["physicalLocation"]
         self.assertEqual(physical["artifactLocation"]["uri"], "sub/AGENTS.md")
         self.assertNotIn("region", physical)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX supports undecodable filename bytes")
+    def test_cli_sarif_lossless_filename_bytes(self):
+        self.put("AGENTS.md", "ok")
+        name = os.fsdecode(b"invalid_\xff")
+        self.put(name + "/AGENTS.md", "")
+        cmd = [sys.executable, str(ROOT / "audit.py"), str(self.root)]
+        plain = subprocess.run(cmd + ["--json"], capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 1)
+        self.assertEqual(json.loads(plain.stdout)["findings"][0]["path"],
+                         name + "/AGENTS.md")
+        result = subprocess.run(cmd + ["--sarif"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        finding = json.loads(result.stdout)["runs"][0]["results"][0]
+        self.assertEqual(finding["ruleId"], "empty_instruction")
+        uri = finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        self.assertEqual(uri, "invalid_%FF/AGENTS.md")
+
+    def test_cli_sarif_with_excluded_directories(self):
+        self.put("AGENTS.md", "ok")
+        self.put("generated/AGENTS.md", "")
+        self.put("other/AGENTS.md", "")
+        cmd = [sys.executable, str(ROOT / "audit.py"), str(self.root), "--sarif"]
+        all_findings = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(all_findings.returncode, 1)
+        self.assertEqual(len(json.loads(all_findings.stdout)["runs"][0]["results"]), 2)
+        filtered = subprocess.run(cmd + ["--exclude-dir", "generated"],
+                                  capture_output=True, text=True)
+        self.assertEqual(filtered.returncode, 1)
+        findings = json.loads(filtered.stdout)["runs"][0]["results"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["locations"][0]["physicalLocation"]
+                         ["artifactLocation"]["uri"], "other/AGENTS.md")
 
     def test_cli_sarif_keeps_exit_codes(self):
         self.put("AGENTS.md", "ok")

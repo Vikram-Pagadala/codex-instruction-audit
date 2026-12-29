@@ -29,7 +29,10 @@ Audit your own explicitly selected repository and additional intended working di
 ```bash
 python audit.py /path/to/repository --scope services/payments --budget 32768
 python audit.py /path/to/repository --fallback TEAM_GUIDE.md --json > instruction-report.json
+python audit.py /path/to/repository --exclude-dir generated --exclude-dir third-party
 ```
+
+Repeat `--exclude-dir NAME` to skip directories with that exact name at any depth, in addition to the default exclusions. Names are literal, not paths or glob patterns. The explicitly selected root is still scanned; requesting a scope inside an excluded directory is invalid. Directory symlinks are still skipped.
 
 Use `--sarif` instead of `--json` for SARIF 2.1.0 review findings:
 
